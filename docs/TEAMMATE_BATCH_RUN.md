@@ -1,21 +1,25 @@
-# Running the Task 14 batch (for a teammate with their own Groq key)
+# Running a review batch (for a teammate with their own Groq key)
 
-**Why you're doing this:** Naman's Groq account hit its daily token quota
-(200,000 tokens/day, shared across the whole org — rotating API keys on the
-*same* Groq account doesn't reset it) partway through generating the 20
-answer files. The code is done and two real calibration bugs were found and
-fixed today; it just needs a account with quota to finish the run.
+**Status:** the original Task 14 run is finished. Its 20 answers are in
+`cases/`, with the summary and traces in `runs/latest/`. That is the
+historical submission: don't replace or edit it. Use this guide only for a
+new review run, which is saved separately under `runs/reviews/`.
+
+**Why your own key:** Groq's free tier has a daily token quota shared across
+the whole account, and one account's quota ran out during the original run.
+Rotating API keys on the *same* account doesn't reset it.
 
 ## 1. Get the code
 
 ```bash
 git clone https://github.com/Namans12/RingSleuth.git
 cd RingSleuth
-git checkout tigergraph-fraud-agent
+git switch master
 git pull
 ```
 
-Confirm you're on commit `7dbca76` or later (`git log --oneline -1`).
+All current work is on `master`. The old `tigergraph-fraud-agent` branch was
+merged and deleted.
 
 ## 2. Get the dataset
 
@@ -27,7 +31,7 @@ subfolder).
 
 ## 3. Set up Python
 
-Python 3.10 or 3.11. From the repo root:
+Python 3.12. From the repo root:
 
 ```bash
 python -m venv .venv
@@ -36,16 +40,25 @@ python -m venv .venv
 # Mac/Linux:
 source .venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r requirements.lock
+```
+
+Install [Ollama](https://ollama.com) and pull the embedding model, which is
+needed even when Groq is the LLM:
+
+```bash
+ollama pull nomic-embed-text
 ```
 
 ## 4. Configure `.env`
 
 Copy `.env.example` to `.env` in the repo root and fill in:
 
-- `TG_HOST`, `TG_USERNAME`, `TG_PASSWORD` — **ask Naman for these directly**
-  (same shared TigerGraph Savanna workspace — the data is already loaded
-  there, so you're connecting to the existing graph, not building a new one).
+- `TG_HOST`, `TG_USERNAME`, `TG_PASSWORD`: **ask Naman for these directly**,
+  and confirm which TigerGraph workspace to use. A clean rerun needs a
+  dedicated review workspace. In the original one, vector search can still
+  retrieve cases from earlier runs. Don't run the setup or load scripts
+  against the original workspace.
 - `GROQ_API_KEY` — **your own Groq key, from your own account** (not
   Naman's — that's the whole point). Free tier is fine:
   https://console.groq.com/keys
@@ -68,36 +81,35 @@ asyncio.run(main())
 
 ## 6. Run the batch
 
+Pick a new label for the run and use it everywhere this guide says
+`review-YYYYMMDD` (letters, digits, `_` and `-` only, 60 characters at most):
+
 ```bash
-python -m scripts.run_batch
+python -m scripts.run_batch --run-id review-YYYYMMDD
 ```
 
-This runs all 20 cases through the LangGraph investigation flow, writes
-`cases/HHG-001.json` … `cases/HHG-020.json`, `runs/latest/batch_summary.json`
-(an aggregate summary), and `runs/latest/traces/HHG-001.trace.json` … (one
-per case — powers the UI's Investigation/Graph tabs; a trace failing never
-costs a case its already-valid answer file). It prints progress per case
-(`--- HHG-001 ---`, then `wrote cases\HHG-001.json (...)`, then
-`wrote runs\latest\traces\HHG-001.trace.json`).
+This runs all 20 cases through the LangGraph investigation flow and writes:
 
-**Make sure you're on commit `c486dea` or later** (`git log --oneline -1`)
-before running — that's when trace files were added. If you already pulled
-an earlier commit and started a run, it's fine to `git pull` now and finish
-with the newer code; you'll just be missing traces for cases already
-written before you pulled (rerun those specific `--case-ids` afterward if
-you want traces for everything).
+- `runs/reviews/review-YYYYMMDD/cases/HHG-001.json` … `HHG-020.json`
+- `runs/reviews/review-YYYYMMDD/traces/HHG-001.trace.json` … (one per case)
+- `runs/reviews/review-YYYYMMDD/batch_summary.json`
+
+Cases are written to the graph with `REVIEW-review-YYYYMMDD-HHG-*` IDs, so
+the original case vertices aren't replaced. The script refuses to reuse an
+existing label unless you pass `--merge`.
 
 **Expect ~4-5 minutes per case** (mostly graph queries, a couple of LLM
 calls), so the full run is roughly **1.5-2 hours**. It's fine to leave it
 running unattended.
 
 **If a case fails** (rate limit, a transient TigerGraph hiccup), the script
-keeps going — failures are recorded in `runs/latest/batch_summary.json`'s
-`errors` field, not fatal. Once it finishes, check which case_ids are
-missing from `cases/`, then rerun just those:
+keeps going and records it under `errors` in that run's
+`batch_summary.json`. A failed trace is recorded there too, even though the
+answer file is kept. Once the batch finishes, rerun just the listed cases
+with the **same label**:
 
 ```bash
-python -m scripts.run_batch --case-ids HHG-011,HHG-013 --merge
+python -m scripts.run_batch --run-id review-YYYYMMDD --case-ids HHG-011,HHG-013 --merge
 ```
 
 `--merge` keeps the already-succeeded cases in the summary and only
@@ -108,11 +120,13 @@ process actually exited before rerunning (`Get-Process python` /
 `ps aux | grep python`) — a "stopped" background job doesn't always
 kill the underlying process, and two runs hitting TigerGraph/Groq at once
 will cause new failures. Kill any stray one manually if it's still there.
+Then start again with a **new label**: the summary is only written when a
+batch finishes, so the interrupted run won't have a complete one.
 
 ## 7. Validate before sending back
 
 ```bash
-python -m src.run.validate_outputs cases
+python -m src.run.validate_outputs runs/reviews/review-YYYYMMDD/cases
 ```
 
 Should print `20/20 files passed.` If anything fails, paste the output back
@@ -124,28 +138,30 @@ Should print `20/20 files passed.` If anything fails, paste the output back
 python -c "
 import json
 from pathlib import Path
-for f in sorted(Path('cases').glob('HHG-*.json')):
+for f in sorted(Path('runs/reviews/review-YYYYMMDD/cases').glob('HHG-*.json')):
     d = json.load(open(f, encoding='utf-8'))['case']
     print(f'{f.stem}: {d[\"verdict\"]:10s} prob={d[\"fraud_probability\"]:.2f} pattern={d[\"pattern\"]}')
 "
 ```
 
 You should see a real mix of `fraud`/`uncertain`/`legitimate` — **not**
-every single case scoring `fraud` at 0.7+. (That exact failure mode is what
-the two bugs fixed today caused; if you somehow still see it, stop and ping
-Naman rather than pushing.)
+every single case scoring `fraud` at 0.7+. (Two calibration bugs,
+since fixed, caused exactly that; if you still see it, stop and ping Naman
+rather than pushing.)
 
 ## 9. Push it back
 
+Push the run on its own branch, not to `master`:
+
 ```bash
-git add -f cases/ runs/
-git commit -m "Task 14: full 20-case batch run"
-git push origin tigergraph-fraud-agent
+git switch -c review/review-YYYYMMDD
+git add -f runs/reviews/review-YYYYMMDD/
+git commit -m "Add review batch review-YYYYMMDD"
+git push -u origin review/review-YYYYMMDD
 ```
 
-(`cases/` and `runs/` are gitignored right now specifically because no
-clean full run had completed yet — `-f` force-adds them past the
-gitignore rule, which is expected and correct once your run is the real,
-final one.)
+`runs/reviews/` is gitignored so review runs aren't committed by accident,
+which is why `-f` is needed here. Don't add anything under `cases/` or
+`runs/latest/`.
 
-Then let Naman know it's done.
+Then let Naman know it's done, and which label you used.
